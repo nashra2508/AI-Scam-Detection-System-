@@ -1,6 +1,147 @@
+import re
+import ipaddress
+from urllib.parse import urlparse
+# Common suspicious message patterns
+SCAM_PATTERNS = {
+    "otp_request": {
+        "patterns": [
+            r"\bshare\s+(?:your\s+)?otp\b",
+            r"\bsend\s+(?:your\s+)?otp\b",
+            r"\bprovide\s+(?:your\s+)?otp\b",
+            r"\breveal\s+(?:your\s+)?otp\b"
+        ],
+        "reason": "Requests confidential OTP information",
+        "risk": 35
+    },
 
+    "password_request": {
+        "patterns": [
+            r"\bshare\s+(?:your\s+)?password\b",
+            r"\bsend\s+(?:your\s+)?password\b",
+            r"\benter\s+(?:your\s+)?password\b"
+        ],
+        "reason": "Requests sensitive password information",
+        "risk": 35
+    },
+
+    "urgent_threat": {
+        "patterns": [
+            r"\baccount will be blocked\b",
+            r"\baccount will be suspended\b",
+            r"\bimmediate action required\b",
+            r"\bwithin \d+ hours\b"
+        ],
+        "reason": "Uses urgency or threats to pressure the recipient",
+        "risk": 20
+    },
+
+    "prize_scam": {
+        "patterns": [
+            r"\byou have won a prize\b",
+            r"\bclaim your lottery\b",
+            r"\bclaim your reward\b"
+        ],
+        "reason": "Uses an unexpected prize or reward claim",
+        "risk": 20
+    },
+
+    "payment_pressure": {
+        "patterns": [
+            r"\bpay immediately\b",
+            r"\btransfer money immediately\b",
+            r"\bsend money to claim\b"
+        ],
+        "reason": "Pressures the recipient to make a payment",
+        "risk": 25
+    }
+}
+def detect_keyword_flags(text: str) -> list:
+    flags = []
+
+    for category, rule in SCAM_PATTERNS.items():
+        for pattern in rule["patterns"]:
+            if re.search(pattern, text, re.IGNORECASE):
+                flags.append({
+                    "text": category,
+                    "reason": rule["reason"],
+                    "risk": rule["risk"]
+                })
+                break
+
+    return flags
+def detect_link_flags(text: str) -> list:
+    flags = []
+
+    urls = re.findall(
+        r'https?://[^\s<>"\']+|www\.[^\s<>"\']+',
+        text,
+        re.IGNORECASE
+    )
+
+    shorteners = {
+        "bit.ly",
+        "tinyurl.com",
+        "t.co",
+        "is.gd",
+        "cutt.ly"
+    }
+
+    for url in urls:
+        cleaned_url = url.rstrip(".,!?;:)]}")
+
+        if cleaned_url.lower().startswith("www."):
+            cleaned_url = "https://" + cleaned_url
+
+        try:
+            parsed = urlparse(cleaned_url)
+            hostname = parsed.hostname
+
+            if not hostname:
+                continue
+
+            reasons = []
+
+            if parsed.scheme != "https":
+                reasons.append("Link does not use HTTPS")
+
+            if parsed.username or parsed.password:
+                reasons.append("URL contains misleading login credentials")
+
+            if hostname.lower() in shorteners:
+                reasons.append("Uses a URL shortening service")
+
+            try:
+                ipaddress.ip_address(hostname)
+                reasons.append("Uses an IP address instead of a domain name")
+            except ValueError:
+                pass
+
+            if hostname.startswith("xn--") or ".xn--" in hostname:
+                reasons.append("Contains an internationalized domain name")
+
+            if reasons:
+                flags.append({
+                    "text": cleaned_url,
+                    "reason": "; ".join(reasons),
+                    "risk": 20
+                })
+
+        except ValueError:
+            continue
+
+    return flags
+def calculate_rule_score(flags: list) -> int:
+    if not flags:
+        return 0
+
+    # Use the strongest indicator plus supporting evidence.
+    strongest = max(flag["risk"] for flag in flags)
+    additional = sum(flag["risk"] for flag in flags) - strongest
+
+    return min(100, strongest + min(additional, 40))
 import os
 import json
+
 
 from dotenv import load_dotenv
 from google import genai
@@ -144,7 +285,13 @@ Provide advice in the requested language.
         )
 
         data = json.loads(response.text)
+        # Run independent rule-based analysis
+        keyword_flags = detect_keyword_flags(text)
+        link_flags = detect_link_flags(text)
 
+        all_rule_flags = keyword_flags + link_flags
+
+        rule_score = calculate_rule_score(all_rule_flags)
         # Validate Gemini's response
         if data.get("verdict") not in ["safe", "suspicious", "scam"]:
             raise ValueError("Invalid verdict returned by AI")
@@ -174,13 +321,32 @@ Provide advice in the requested language.
         if not all(isinstance(item, str) for item in advice):
             raise ValueError("Invalid advice format")
 
+        combined_flags = data["red_flags"] + [
+         {
+          "text": flag["text"],
+          "reason": flag["reason"]
+         }
+         for flag in all_rule_flags
+        ]
+
+        final_score = max(data["score"], rule_score)
+
+        final_verdict = data["verdict"]
+
+        if rule_score >= 75:
+           final_verdict = "scam"
+        elif rule_score >= 40 and final_verdict == "safe":
+           final_verdict = "suspicious"
+
         result.update({
-            "verdict": data["verdict"],
-            "score": score,
-            "red_flags": red_flags,
-            "advice": advice,
-            "error": None
+          "verdict": final_verdict,
+          "score": final_score,
+          "red_flags": combined_flags,
+          "advice": data["advice"],
+          "error": None
+
         })
+    
 
     except Exception as e:
         result["error"] = str(e)
